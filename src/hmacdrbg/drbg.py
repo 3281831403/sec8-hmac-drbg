@@ -18,8 +18,9 @@ _MAX_BYTES = 65536
 _RESEED_INTERVAL = 16
 _MAX_ENTROPY = 128
 _MAX_ADDITIONAL = 64
+_MAX_RESEED_COUNTER = 2 ** 32 - 1
 _STATE_TEXT = re.compile(
-    r"^drbg1 K=([0-9a-f]{1,64}) V=([0-9a-f]{1,64}) C=([0-9a-f]{1,8}) R=([0-9a-f]{1,8})\Z"
+    r"^drbg1 K=([0-9a-f]{64}) V=([0-9a-f]{64}) C=([0-9a-f]{8}) R=([0-9a-f]{8})\Z"
 )
 
 
@@ -27,15 +28,19 @@ def _hmac(key, data):
     return hmac.new(key, data, _HASH).digest()
 
 
-def _update(state, provided):
-    key = state["key"]
-    value = state["value"]
-    key = _hmac(key, value + b"\x01" + provided)
+def _update(key, value, provided):
+    """HMAC-DRBG Update on ``(K, V)`` using the provided material.
+
+    The first round is domain-separated with ``0x00`` and always runs; when
+    ``provided`` is non-empty a second round separated with ``0x01`` follows.
+    Returns the new ``(key, value)`` pair without touching any state dict.
+    """
+    key = _hmac(key, value + b"\x00" + provided)
     value = _hmac(key, value)
     if provided:
-        key = _hmac(key, value + b"\x00" + provided)
+        key = _hmac(key, value + b"\x01" + provided)
         value = _hmac(key, value)
-    return {"key": key, "value": value, "counter": 0, "reseed_counter": state["reseed_counter"]}
+    return key, value
 
 
 def _check_entropy(entropy, minimum):
@@ -57,72 +62,96 @@ def _check_additional(additional):
 
 
 def instantiate(entropy, nonce, personalization=b""):
-    """Create a fresh generator state from entropy, nonce and personalization."""
+    """Create a fresh generator state from entropy, nonce and personalization.
+
+    All three byte strings participate in the seed material: identical inputs
+    reproduce the same state, while changing the nonce ("randomness") or the
+    personalization string yields a different state.
+    """
     entropy = _check_entropy(entropy, 32)
     nonce = _check_entropy(nonce, 8)
     personalization = _check_additional(personalization)
-    base = {"key": b"\x01" * _BLOCK, "value": b"\x00" * _BLOCK, "counter": 0, "reseed_counter": 1}
-    seeded = _update(base, entropy + nonce)
-    return {"key": seeded["key"], "value": seeded["value"], "counter": 0, "reseed_counter": 1}
+    key, value = _update(
+        b"\x00" * _BLOCK,
+        b"\x01" * _BLOCK,
+        entropy + nonce + personalization,
+    )
+    return {"key": key, "value": value, "counter": 0, "reseed_counter": 1}
 
 
 def reseed(state, entropy, additional=b""):
-    """Mix fresh entropy into the state and reset the request counter."""
+    """Mix fresh entropy into the state, reset the request counter and bump
+    the reseed counter."""
     _check_state(state)
     entropy = _check_entropy(entropy, 32)
     additional = _check_additional(additional)
-    material = state["value"] + entropy + additional
-    seeded = _update(state, material)
+    # Domain-separated with a leading 0x01; binds the current internal value
+    # together with the fresh entropy and any additional input.
+    provided = b"\x01" + state["value"] + entropy + additional
+    key, value = _update(state["key"], state["value"], provided)
     return {
-        "key": seeded["key"],
-        "value": seeded["value"],
+        "key": key,
+        "value": value,
         "counter": 0,
-        "reseed_counter": 0,
+        "reseed_counter": state["reseed_counter"] + 1,
     }
 
 
 def generate(state, length, additional=b""):
-    """Produce ``length`` bytes and the updated state."""
+    """Produce ``length`` bytes (1..65536) and the successor state.
+
+    Additional input is mixed into ``(K, V)`` once before any output block is
+    taken and once again after the blocks have been produced. Output blocks
+    iterate ``V = HMAC(K, V)``, so a request longer than one block advances
+    the internal value block by block and never reuses a block. With empty
+    additional input the post-output update still runs its single ``0x00``
+    round, so ``(K, V)`` advances on every request.
+    """
     _check_state(state)
     if type(length) is not int or not (1 <= length <= _MAX_BYTES):
         raise ValueError("invalid length")
     additional = _check_additional(additional)
     if reseed_required(state):
         raise ValueError("reseed required")
-    working = state
-    key = working["key"]
-    value = working["value"]
+
+    key = state["key"]
+    value = state["value"]
+
+    # Mix additional input before taking output.
+    if additional:
+        key, value = _update(key, value, additional)
+
     output = bytearray()
     while len(output) < length:
         value = _hmac(key, value)
         output.extend(value)
-    if additional:
-        key = _hmac(key, value + b"\x00" + additional)
-        value = _hmac(key, value)
-    if additional:
-        key = _hmac(key, value + b"\x01" + additional)
-        value = _hmac(key, value)
+    data = bytes(output[:length])
+
+    # Mix additional input again after the output blocks. With empty
+    # additional input this still runs the single 0x00 round.
+    key, value = _update(key, value, additional)
+
     next_state = {
         "key": key,
         "value": value,
         "counter": state["counter"] + 1,
         "reseed_counter": state["reseed_counter"],
     }
-    return next_state, bytes(output[:length])
+    return next_state, data
 
 
 def reseed_required(state):
     """Report whether the request counter has reached the reseed interval."""
     _check_state(state)
-    return state["counter"] > _RESEED_INTERVAL
+    return state["counter"] >= _RESEED_INTERVAL
 
 
 def encode_state(state):
-    """Render the generator state as fixed width canonical text."""
+    """Render the generator state as fixed-width, lowercase canonical text."""
     _check_state(state)
     return "drbg1 K=%s V=%s C=%08x R=%08x" % (
-        state["key"].hex().upper(),
-        state["value"].hex().upper(),
+        state["key"].hex(),
+        state["value"].hex(),
         state["counter"],
         state["reseed_counter"],
     )
@@ -158,6 +187,6 @@ def _check_state(state):
     reseed_counter = state.get("reseed_counter")
     if type(counter) is not int or not (0 <= counter <= _RESEED_INTERVAL):
         raise ValueError("invalid state")
-    if type(reseed_counter) is not int or not (1 <= reseed_counter < 2 ** 64):
+    if type(reseed_counter) is not int or not (1 <= reseed_counter <= _MAX_RESEED_COUNTER):
         raise ValueError("invalid state")
     return state
